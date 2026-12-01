@@ -8,7 +8,7 @@ import requests
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 OILPRICEAPI_KEY = os.environ["OILPRICEAPI_KEY"]
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 STATE_FILE = Path("oil_state.json")
 THRESHOLD = 1.0  # поріг: зміна > $1.00 від попереднього сповіщення
@@ -41,7 +41,8 @@ def fetch_raw_news(limit: int = 5) -> list[str]:
             if len(items) >= limit:
                 break
         return items
-    except Exception:
+    except Exception as exc:
+        print(f"Помилка завантаження RSS: {exc}")
         return []
 
 
@@ -50,6 +51,7 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
         return "• Свіжі новини тимчасово недоступні."
 
     if not GEMINI_API_KEY:
+        print("GEMINI_API_KEY не задано — використовую заголовки новин.")
         return "\n".join(f"• {html.escape(n)}" for n in news_items[:3])
 
     prompt = (
@@ -63,7 +65,7 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
     try:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-3.8-flash:generateContent?key={GEMINI_API_KEY}"
+            f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
         )
         resp = requests.post(
             url,
@@ -73,7 +75,8 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
         resp.raise_for_status()
         text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
         return html.escape(text)
-    except Exception:
+    except Exception as exc:
+        print(f"Помилка запиту до Gemini API: {exc}")
         return "\n".join(f"• {html.escape(n)}" for n in news_items[:3])
 
 
