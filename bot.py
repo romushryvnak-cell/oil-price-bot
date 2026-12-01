@@ -1,0 +1,164 @@
+import html
+import json
+import os
+import xml.etree.ElementTree as ET
+from pathlib import Path
+import requests
+
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+OILPRICEAPI_KEY = os.environ["OILPRICEAPI_KEY"]
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+
+STATE_FILE = Path("oil_state.json")
+THRESHOLD = 1.0  # поріг: зміна > $1.00 від попереднього сповіщення
+
+
+def fetch_oil_price(code: str) -> float:
+    url = "https://api.oilpriceapi.com/v1/prices/latest"
+    resp = requests.get(
+        url,
+        params={"by_code": code},
+        headers={"Authorization": f"Token {OILPRICEAPI_KEY}"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return float(resp.json()["data"]["price"])
+
+
+def fetch_raw_news(limit: int = 5) -> list[str]:
+    rss_url = "https://oilprice.com/rss/main"
+    try:
+        resp = requests.get(rss_url, timeout=15)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.content)
+        items = []
+        for item in root.findall(".//item"):
+            title = (item.findtext("title") or "").strip()
+            desc = (item.findtext("description") or "").strip()
+            if title:
+                items.append(f"{title} — {desc[:200]}")
+            if len(items) >= limit:
+                break
+        return items
+    except Exception:
+        return []
+
+
+def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
+    if not news_items:
+        return "• Свіжі новини тимчасово недоступні."
+
+    if not GEMINI_API_KEY:
+        return "\n".join(f"• {html.escape(n)}" for n in news_items[:3])
+
+    prompt = (
+        "Ти фінансовий аналітик. На основі наведених нижче свіжих новин ринку нафти "
+        "поясни українською мовою у 2–3 коротких пунктах (маркер •), чому змінилася ціна на нафту.\n"
+        "Пиши просто, без вступних фраз і без символів зірочки.\n\n"
+        f"Зміна ціни: {price_summary}\n\n"
+        "Останні новини:\n" + "\n".join(f"- {n}" for n in news_items)
+    )
+
+    try:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-3.8-flash:generateContent?key={GEMINI_API_KEY}"
+        )
+        resp = requests.post(
+            url,
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        return html.escape(text)
+    except Exception:
+        return "\n".join(f"• {html.escape(n)}" for n in news_items[:3])
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return {"brent": data.get("brent"), "wti": data.get("wti")}
+    return {"brent": None, "wti": None}
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def send_telegram(text: str) -> None:
+    resp = requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
+def main() -> None:
+    brent = fetch_oil_price("BRENT_CRUDE_USD")
+    wti = fetch_oil_price("WTI_CRUDE_USD")
+    state = load_state()
+
+    if state["brent"] is None or state["wti"] is None:
+        state["brent"] = brent
+        state["wti"] = wti
+        save_state(state)
+        send_telegram(
+            "✅ <b>Моніторинг нафти запущено</b>\n"
+            f"Базова ціна Brent: <b>${brent:.2f}</b>\n"
+            f"Базова ціна WTI: <b>${wti:.2f}</b>\n"
+            f"Поріг сповіщення: &gt; ${THRESHOLD:.2f} від попереднього сповіщення"
+        )
+        return
+
+    brent_diff = brent - state["brent"]
+    wti_diff = wti - state["wti"]
+
+    brent_triggered = abs(brent_diff) > THRESHOLD
+    wti_triggered = abs(wti_diff) > THRESHOLD
+
+    if not (brent_triggered or wti_triggered):
+        print(
+            f"Змін > ${THRESHOLD:.2f} немає. "
+            f"Brent: {brent:.2f} (diff {brent_diff:+.2f}), "
+            f"WTI: {wti:.2f} (diff {wti_diff:+.2f})"
+        )
+        return
+
+    lines = ["🛢 <b>Рух ціни на нафту понад $1</b>\n"]
+    summary_parts = []
+
+    if brent_triggered:
+        icon = "📈" if brent_diff > 0 else "📉"
+        lines.append(
+            f"{icon} <b>Brent:</b> ${brent:.2f} ({brent_diff:+.2f}$ від ${state['brent']:.2f})"
+        )
+        summary_parts.append(f"Brent {brent_diff:+.2f}$ до ${brent:.2f}")
+
+    if wti_triggered:
+        icon = "📈" if wti_diff > 0 else "📉"
+        lines.append(
+            f"{icon} <b>WTI:</b> ${wti:.2f} ({wti_diff:+.2f}$ від ${state['wti']:.2f})"
+        )
+        summary_parts.append(f"WTI {wti_diff:+.2f}$ до ${wti:.2f}")
+
+    news_items = fetch_raw_news(limit=5)
+    reasons_uk = summarize_reasons_uk(", ".join(summary_parts), news_items)
+
+    lines.append("\n<b>Основні причини:</b>")
+    lines.append(reasons_uk)
+
+    send_telegram("\n".join(lines))
+
+    if brent_triggered:
+        state["brent"] = brent
+    if wti_triggered:
+        state["wti"] = wti
+    save_state(state)
+
+
+if __name__ == "__main__":
+    main()
