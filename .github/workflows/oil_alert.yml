@@ -39,4 +39,7 @@ jobs:
           if ! git diff --staged --quiet; then
             git commit -m "chore: update last notified oil price"
             git push
+          elif [ "$(date +'%d')" = "01" ] && [ "$(date +'%H')" = "12" ]; then
+            git commit --allow-empty -m "chore: keep workflow active"
+            git push
           fi
