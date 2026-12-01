@@ -46,6 +46,27 @@ def fetch_raw_news(limit: int = 5) -> list[str]:
         return []
 
 
+def pick_gemini_model() -> str:
+    resp = requests.get(
+        f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
+        timeout=15,
+    )
+    resp.raise_for_status()
+    models = resp.json().get("models", [])
+    supported = [
+        m["name"]
+        for m in models
+        if "generateContent" in m.get("supportedGenerationMethods", [])
+    ]
+    for preferred in ("gemini-3-flash", "gemini-2.5-flash", "flash"):
+        for name in supported:
+            if preferred in name:
+                return name
+    if supported:
+        return supported[0]
+    raise RuntimeError("Не знайдено жодної моделі з підтримкою generateContent")
+
+
 def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
     if not news_items:
         return "• Свіжі новини тимчасово недоступні."
@@ -63,10 +84,8 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
     )
 
     try:
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-        )
+        model_name = pick_gemini_model()
+        url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_API_KEY}"
         resp = requests.post(
             url,
             json={"contents": [{"parts": [{"text": prompt}]}]},
