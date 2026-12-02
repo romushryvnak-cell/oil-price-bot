@@ -1,4 +1,6 @@
+import csv
 import html
+import io
 import json
 import os
 import xml.etree.ElementTree as ET
@@ -6,12 +8,32 @@ from pathlib import Path
 import requests
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+DEFAULT_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
+SUBSCRIBERS_CSV_URL = os.environ.get("SUBSCRIBERS_CSV_URL", "").strip()
 OILPRICEAPI_KEY = os.environ["OILPRICEAPI_KEY"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 STATE_FILE = Path("oil_state.json")
 THRESHOLD = 1.0  # поріг: зміна > $1.00 від попереднього сповіщення
+
+
+def get_subscriber_ids() -> list[str]:
+    chat_ids = {DEFAULT_CHAT_ID} if DEFAULT_CHAT_ID else set()
+    if not SUBSCRIBERS_CSV_URL:
+        return list(chat_ids)
+
+    try:
+        resp = requests.get(SUBSCRIBERS_CSV_URL, timeout=15)
+        resp.raise_for_status()
+        reader = csv.DictReader(io.StringIO(resp.text))
+        for row in reader:
+            raw_id = (row.get("chat_id") or "").strip()
+            if raw_id.lstrip("-").isdigit():
+                chat_ids.add(raw_id)
+    except Exception as exc:
+        print(f"Помилка читання списку підписників із Google Sheets: {exc}")
+
+    return list(chat_ids)
 
 
 def fetch_oil_price(code: str) -> float:
@@ -111,12 +133,16 @@ def save_state(state: dict) -> None:
 
 
 def send_telegram(text: str) -> None:
-    resp = requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"},
-        timeout=15,
-    )
-    resp.raise_for_status()
+    subscribers = get_subscriber_ids()
+    print(f"Надсилання сповіщення для {len(subscribers)} підписників...")
+    for chat_id in subscribers:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"Не вдалося надіслати користувачу {chat_id}: {resp.text}")
 
 
 def main() -> None:
