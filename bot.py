@@ -77,16 +77,21 @@ def get_candidate_models() -> list[str]:
     )
     resp.raise_for_status()
     models = resp.json().get("models", [])
+    excluded = ("tts", "image", "audio", "embedding", "robotics", "computer-use")
     supported = [
         m["name"]
         for m in models
         if "generateContent" in m.get("supportedGenerationMethods", [])
+        and not any(tag in m["name"].lower() for tag in excluded)
     ]
     ordered = []
-    for preferred in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash"):
-        for name in supported:
-            if preferred in name and name not in ordered:
-                ordered.append(name)
+    for exact in (
+        "models/gemini-2.5-flash",
+        "models/gemini-2.5-flash-lite",
+        "models/gemini-3-flash-preview",
+    ):
+        if exact in supported:
+            ordered.append(exact)
     for name in supported:
         if "flash" in name and name not in ordered:
             ordered.append(name)
