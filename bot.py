@@ -3,6 +3,7 @@ import html
 import io
 import json
 import os
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import requests
@@ -19,7 +20,8 @@ THRESHOLD = 1.0  # поріг: зміна > $1.00 від попередньог�
 
 def get_subscriber_ids() -> list[str]:
     chat_ids = {DEFAULT_CHAT_ID} if DEFAULT_CHAT_ID else set()
-    if not SUBSCRIBERS_CSV_URL:
+    if not SUBSCRIBERS_CSV_URL.startswith("http"):
+        print("SUBSCRIBERS_CSV_URL не задано або не починається з https://")
         return list(chat_ids)
 
     try:
@@ -68,7 +70,7 @@ def fetch_raw_news(limit: int = 5) -> list[str]:
         return []
 
 
-def pick_gemini_model() -> str:
+def get_candidate_models() -> list[str]:
     resp = requests.get(
         f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
         timeout=15,
@@ -80,13 +82,15 @@ def pick_gemini_model() -> str:
         for m in models
         if "generateContent" in m.get("supportedGenerationMethods", [])
     ]
-    for preferred in ("gemini-3-flash", "gemini-2.5-flash", "flash"):
+    ordered = []
+    for preferred in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash"):
         for name in supported:
-            if preferred in name:
-                return name
-    if supported:
-        return supported[0]
-    raise RuntimeError("Не знайдено жодної моделі з підтримкою generateContent")
+            if preferred in name and name not in ordered:
+                ordered.append(name)
+    for name in supported:
+        if "flash" in name and name not in ordered:
+            ordered.append(name)
+    return ordered or supported[:2]
 
 
 def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
@@ -106,19 +110,26 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
     )
 
     try:
-        model_name = pick_gemini_model()
-        url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_API_KEY}"
-        resp = requests.post(
-            url,
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=20,
-        )
-        resp.raise_for_status()
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-        return html.escape(text)
+        candidates = get_candidate_models()
+        for model_name in candidates[:3]:
+            url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            for attempt in range(2):
+                resp = requests.post(
+                    url,
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                    timeout=20,
+                )
+                if resp.status_code == 503:
+                    print(f"Модель {model_name} тимчасово перевантажена (503), пробую далі...")
+                    time.sleep(2)
+                    continue
+                resp.raise_for_status()
+                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                return html.escape(text)
     except Exception as exc:
         print(f"Помилка запиту до Gemini API: {exc}")
-        return "\n".join(f"• {html.escape(n)}" for n in news_items[:3])
+
+    return "\n".join(f"• {html.escape(n)}" for n in news_items[:3])
 
 
 def load_state() -> dict:
