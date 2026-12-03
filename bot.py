@@ -86,16 +86,19 @@ def get_candidate_models() -> list[str]:
     ]
     ordered = []
     for exact in (
-        "models/gemini-2.5-flash",
-        "models/gemini-2.5-flash-lite",
         "models/gemini-3-flash-preview",
+        "models/gemini-2.5-flash-lite",
+        "models/gemini-2.5-pro",
     ):
         if exact in supported:
             ordered.append(exact)
     for name in supported:
         if "flash" in name and name not in ordered:
             ordered.append(name)
-    return ordered or supported[:2]
+    for name in supported:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
 
 
 def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
@@ -116,7 +119,7 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
 
     try:
         candidates = get_candidate_models()
-        for model_name in candidates[:3]:
+        for model_name in candidates[:5]:
             url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_API_KEY}"
             for attempt in range(2):
                 resp = requests.post(
@@ -124,12 +127,18 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
                     json={"contents": [{"parts": [{"text": prompt}]}]},
                     timeout=20,
                 )
-                if resp.status_code == 503:
-                    print(f"Модель {model_name} тимчасово перевантажена (503), пробую далі...")
+                if resp.status_code == 404:
+                    print(f"Модель {model_name} недоступна (404), пробую наступну...")
+                    break
+                if resp.status_code in (429, 503):
+                    print(f"Модель {model_name} тимчасово зайнята ({resp.status_code}), пробую далі...")
                     time.sleep(2)
                     continue
-                resp.raise_for_status()
+                if not resp.ok:
+                    print(f"Помилка {resp.status_code} для {model_name}: {resp.text[:120]}")
+                    break
                 text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                print(f"Успішно використано модель: {model_name}")
                 return html.escape(text)
     except Exception as exc:
         print(f"Помилка запиту до Gemini API: {exc}")
