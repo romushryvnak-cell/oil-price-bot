@@ -70,6 +70,24 @@ def fetch_raw_news(limit: int = 5) -> list[str]:
         return []
 
 
+def fallback_translate_uk(news_items: list[str]) -> str:
+    translated = []
+    for item in news_items[:3]:
+        title = item.split(" — ")[0].strip()
+        try:
+            resp = requests.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "en", "tl": "uk", "dt": "t", "q": title},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            uk_text = "".join(part[0] for part in resp.json()[0] if part[0])
+            translated.append(f"• {html.escape(uk_text)}")
+        except Exception:
+            translated.append(f"• {html.escape(title)}")
+    return "\n".join(translated)
+
+
 def get_candidate_models() -> list[str]:
     resp = requests.get(
         f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
@@ -106,8 +124,8 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
         return "• Свіжі новини тимчасово недоступні."
 
     if not GEMINI_API_KEY:
-        print("GEMINI_API_KEY не задано — використовую заголовки новин.")
-        return "\n".join(f"• {html.escape(n)}" for n in news_items[:3])
+        print("GEMINI_API_KEY не задано — використовую резервний переклад.")
+        return fallback_translate_uk(news_items)
 
     prompt = (
         "Ти фінансовий аналітик. На основі наведених нижче свіжих новин ринку нафти "
@@ -128,14 +146,11 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
                     timeout=20,
                 )
                 if resp.status_code == 404:
-                    print(f"Модель {model_name} недоступна (404), пробую наступну...")
                     break
                 if resp.status_code in (429, 503):
-                    print(f"Модель {model_name} тимчасово зайнята ({resp.status_code}), пробую далі...")
                     time.sleep(2)
                     continue
                 if not resp.ok:
-                    print(f"Помилка {resp.status_code} для {model_name}: {resp.text[:120]}")
                     break
                 text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                 print(f"Успішно використано модель: {model_name}")
@@ -143,7 +158,8 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
     except Exception as exc:
         print(f"Помилка запиту до Gemini API: {exc}")
 
-    return "\n".join(f"• {html.escape(n)}" for n in news_items[:3])
+    print("Усі моделі Gemini тимчасово недоступні — вмикаю резервний переклад.")
+    return fallback_translate_uk(news_items)
 
 
 def load_state() -> dict:
