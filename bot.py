@@ -38,11 +38,11 @@ def get_subscriber_ids() -> list[str]:
     return list(chat_ids)
 
 
-def fetch_oil_price(code: str) -> float:
+def fetch_brent_price() -> float:
     url = "https://api.oilpriceapi.com/v1/prices/latest"
     resp = requests.get(
         url,
-        params={"by_code": code},
+        params={"by_code": "BRENT_CRUDE_USD"},
         headers={"Authorization": f"Token {OILPRICEAPI_KEY}"},
         timeout=15,
     )
@@ -129,7 +129,7 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
 
     prompt = (
         "Ти фінансовий аналітик. На основі наведених нижче свіжих новин ринку нафти "
-        "поясни українською мовою у 2–3 коротких пунктах (маркер •), чому змінилася ціна на нафту.\n"
+        "поясни українською мовою у 2–3 коротких пунктах (маркер •), чому змінилася ціна на нафту Brent.\n"
         "Пиши просто, без вступних фраз і без символів зірочки.\n\n"
         f"Зміна ціни: {price_summary}\n\n"
         "Останні новини:\n" + "\n".join(f"- {n}" for n in news_items)
@@ -165,8 +165,8 @@ def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
 def load_state() -> dict:
     if STATE_FILE.exists():
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        return {"brent": data.get("brent"), "wti": data.get("wti")}
-    return {"brent": None, "wti": None}
+        return {"brent": data.get("brent")}
+    return {"brent": None}
 
 
 def save_state(state: dict) -> None:
@@ -187,65 +187,41 @@ def send_telegram(text: str) -> None:
 
 
 def main() -> None:
-    brent = fetch_oil_price("BRENT_CRUDE_USD")
-    wti = fetch_oil_price("WTI_CRUDE_USD")
+    brent = fetch_brent_price()
     state = load_state()
 
-    if state["brent"] is None or state["wti"] is None:
+    if state["brent"] is None:
         state["brent"] = brent
-        state["wti"] = wti
         save_state(state)
         send_telegram(
-            "✅ <b>Моніторинг нафти запущено</b>\n"
+            "✅ <b>Моніторинг нафти Brent запущено</b>\n"
             f"Базова ціна Brent: <b>${brent:.2f}</b>\n"
-            f"Базова ціна WTI: <b>${wti:.2f}</b>\n"
             f"Поріг сповіщення: &gt; ${THRESHOLD:.2f} від попереднього сповіщення"
         )
         return
 
     brent_diff = brent - state["brent"]
-    wti_diff = wti - state["wti"]
-
-    brent_triggered = abs(brent_diff) > THRESHOLD
-    wti_triggered = abs(wti_diff) > THRESHOLD
-
-    if not (brent_triggered or wti_triggered):
+    if abs(brent_diff) <= THRESHOLD:
         print(
             f"Змін > ${THRESHOLD:.2f} немає. "
-            f"Brent: {brent:.2f} (diff {brent_diff:+.2f}), "
-            f"WTI: {wti:.2f} (diff {wti_diff:+.2f})"
+            f"Brent: {brent:.2f} (diff {brent_diff:+.2f})"
         )
         return
 
-    lines = ["🛢 <b>Рух ціни на нафту понад $1</b>\n"]
-    summary_parts = []
-
-    if brent_triggered:
-        icon = "📈" if brent_diff > 0 else "📉"
-        lines.append(
-            f"{icon} <b>Brent:</b> ${brent:.2f} ({brent_diff:+.2f}$ від ${state['brent']:.2f})"
-        )
-        summary_parts.append(f"Brent {brent_diff:+.2f}$ до ${brent:.2f}")
-
-    if wti_triggered:
-        icon = "📈" if wti_diff > 0 else "📉"
-        lines.append(
-            f"{icon} <b>WTI:</b> ${wti:.2f} ({wti_diff:+.2f}$ від ${state['wti']:.2f})"
-        )
-        summary_parts.append(f"WTI {wti_diff:+.2f}$ до ${wti:.2f}")
-
+    icon = "📈" if brent_diff > 0 else "📉"
+    summary = f"Brent {brent_diff:+.2f}$ до ${brent:.2f}"
     news_items = fetch_raw_news(limit=5)
-    reasons_uk = summarize_reasons_uk(", ".join(summary_parts), news_items)
+    reasons_uk = summarize_reasons_uk(summary, news_items)
 
-    lines.append("\n<b>Основні причини:</b>")
-    lines.append(reasons_uk)
+    message = (
+        "🛢 <b>Рух ціни на нафту Brent понад $1</b>\n\n"
+        f"{icon} <b>Brent:</b> ${brent:.2f} ({brent_diff:+.2f}$ від ${state['brent']:.2f})\n\n"
+        "<b>Основні причини:</b>\n"
+        f"{reasons_uk}"
+    )
 
-    send_telegram("\n".join(lines))
-
-    if brent_triggered:
-        state["brent"] = brent
-    if wti_triggered:
-        state["wti"] = wti
+    send_telegram(message)
+    state["brent"] = brent
     save_state(state)
 
 
