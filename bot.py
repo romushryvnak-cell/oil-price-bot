@@ -4,12 +4,8 @@ import io
 import json
 import os
 import time
-import urllib.parse
 import xml.etree.ElementTree as ET
-from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
-
 import requests
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -18,7 +14,7 @@ SUBSCRIBERS_CSV_URL = os.environ.get("SUBSCRIBERS_CSV_URL", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 STATE_FILE = Path("oil_state.json")
-KYIV_TZ = ZoneInfo("Europe/Kyiv")
+THRESHOLD = 1.0  # поріг: зміна > $1.00 від попереднього сповіщення
 
 
 def get_subscriber_ids() -> list[str]:
@@ -41,115 +37,19 @@ def get_subscriber_ids() -> list[str]:
     return list(chat_ids)
 
 
-def fetch_brent_data() -> dict:
-    """Отримує поточну ціну Brent (BZ=F), контекст тижня/місяця та дані для графіка."""
+def fetch_brent_price() -> float:
     url = "https://query1.finance.yahoo.com/v8/finance/chart/BZ=F"
     headers = {"User-Agent": "Mozilla/5.0"}
     resp = requests.get(
         url,
-        params={"interval": "1d", "range": "1mo"},
+        params={"interval": "1m", "range": "1d"},
         headers=headers,
         timeout=15,
     )
     resp.raise_for_status()
-    result = resp.json()["chart"]["result"][0]
-    meta = result["meta"]
-    current_price = float(meta["regularMarketPrice"])
-    day_high = meta.get("regularMarketDayHigh")
-    day_low = meta.get("regularMarketDayLow")
-
-    timestamps = result.get("timestamp", [])
-    closes = result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
-
-    history = []
-    for ts, close in zip(timestamps, closes):
-        if close is not None:
-            dt = datetime.fromtimestamp(ts, tz=KYIV_TZ)
-            history.append((dt.strftime("%d.%m"), float(close)))
-
-    week_ref = history[-6][1] if len(history) >= 6 else (history[0][1] if history else current_price)
-    month_ref = history[0][1] if history else current_price
-    chart_points = history[-10:] if history else []
-
-    return {
-        "price": current_price,
-        "day_high": float(day_high) if day_high is not None else current_price,
-        "day_low": float(day_low) if day_low is not None else current_price,
-        "week_diff": current_price - week_ref,
-        "week_pct": ((current_price - week_ref) / week_ref * 100) if week_ref else 0.0,
-        "month_diff": current_price - month_ref,
-        "month_pct": ((current_price - month_ref) / month_ref * 100) if month_ref else 0.0,
-        "chart_labels": [p[0] for p in chart_points],
-        "chart_values": [round(p[1], 2) for p in chart_points],
-    }
-
-
-def fetch_nbu_rates() -> dict | None:
-    """Отримує офіційний курс USD/UAH та EUR/UAH від НБУ."""
-    try:
-        resp = requests.get(
-            "https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?json",
-            timeout=15,
-        )
-        resp.raise_for_status()
-        rates = {}
-        for item in resp.json():
-            cc = item.get("cc")
-            if cc in ("USD", "EUR"):
-                rates[cc] = float(item["rate"])
-        if "USD" in rates and "EUR" in rates:
-            return rates
-    except Exception as exc:
-        print(f"Помилка отримання курсів НБУ: {exc}")
-    return None
-
-
-def fetch_chart_image(labels: list[str], values: list[float]) -> bytes | None:
-    """Генерує міні-графік ціни Brent за 10 торгових днів через QuickChart.io."""
-    if len(values) < 2:
-        return None
-    line_color = "#16a34a" if values[-1] >= values[0] else "#dc2626"
-    bg_color = "rgba(22, 163, 74, 0.15)" if values[-1] >= values[0] else "rgba(220, 38, 38, 0.15)"
-
-    chart_config = {
-        "type": "line",
-        "data": {
-            "labels": labels,
-            "datasets": [
-                {
-                    "label": "Brent (BZ=F), $",
-                    "data": values,
-                    "borderColor": line_color,
-                    "backgroundColor": bg_color,
-                    "fill": True,
-                    "tension": 0.25,
-                    "pointRadius": 3,
-                }
-            ],
-        },
-        "options": {
-            "plugins": {
-                "title": {
-                    "display": True,
-                    "text": "Динаміка Brent (BZ=F) за останні 10 торгових днів",
-                    "font": {"size": 15},
-                },
-                "legend": {"display": False},
-            },
-            "scales": {
-                "y": {"beginAtZero": False},
-            },
-        },
-    }
-    encoded = urllib.parse.quote(json.dumps(chart_config))
-    url = f"https://quickchart.io/chart?w=720&h=360&bkg=white&c={encoded}"
-    try:
-        resp = requests.get(url, timeout=15)
-        resp.raise_for_status()
-        return resp.content
-    except Exception as exc:
-        print(f"Помилка генерації графіка: {exc}")
-        return None
+    data = resp.json()
+    meta = data["chart"]["result"][0]["meta"]
+    return float(meta["regularMarketPrice"])
 
 
 def fetch_raw_news(limit: int = 5) -> list[str]:
@@ -174,7 +74,7 @@ def fetch_raw_news(limit: int = 5) -> list[str]:
 
 def fallback_translate_uk(news_items: list[str]) -> str:
     translated = []
-    for item in news_items[:2]:
+    for item in news_items[:3]:
         title = item.split(" — ")[0].strip()
         try:
             resp = requests.get(
@@ -221,25 +121,19 @@ def get_candidate_models() -> list[str]:
     return ordered
 
 
-def summarize_with_forecast_uk(
-    price_summary: str,
-    fx_summary: str,
-    news_items: list[str],
-) -> str:
+def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
     if not news_items:
         return "• Свіжі новини тимчасово недоступні."
 
     if not GEMINI_API_KEY:
+        print("GEMINI_API_KEY не задано — використовую резервний переклад.")
         return fallback_translate_uk(news_items)
 
     prompt = (
-        "Ти фінансовий аналітик ринку нафтопродуктів в Україні.\n"
-        "На основі новин і котирувань напиши стислу відповідь українською (до 600 символів), "
-        "без вступних слів і без зірочок (*):\n"
-        "1) 2 короткі пункти (маркер •), що саме вплинуло на ціну Brent.\n"
-        "2) Останній рядок починай із '⛽ Вплив на гурт/стелу:' — 1 коротке речення про "
-        "ймовірний тиск на гуртові та роздрібні ціни пального в Україні (врахуй нафту і курс).\n\n"
-        f"Ситуація: {price_summary}. {fx_summary}\n\n"
+        "Ти фінансовий аналітик. На основі наведених нижче свіжих новин ринку нафти "
+        "поясни українською мовою у 2–3 коротких пунктах (маркер •), чому змінилася ціна на нафту Brent.\n"
+        "Пиши просто, без вступних фраз і без символів зірочки.\n\n"
+        f"Зміна ціни: {price_summary}\n\n"
         "Останні новини:\n" + "\n".join(f"- {n}" for n in news_items)
     )
 
@@ -247,7 +141,7 @@ def summarize_with_forecast_uk(
         candidates = get_candidate_models()
         for model_name in candidates[:5]:
             url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_API_KEY}"
-            for _ in range(2):
+            for attempt in range(2):
                 resp = requests.post(
                     url,
                     json={"contents": [{"parts": [{"text": prompt}]}]},
@@ -273,95 +167,63 @@ def summarize_with_forecast_uk(
 def load_state() -> dict:
     if STATE_FILE.exists():
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        return {
-            "brent": data.get("brent"),
-            "last_daily_date": data.get("last_daily_date"),
-        }
-    return {"brent": None, "last_daily_date": None}
+        return {"brent": data.get("brent")}
+    return {"brent": None}
 
 
 def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
-def send_telegram(text: str, chart_bytes: bytes | None = None) -> None:
+def send_telegram(text: str) -> None:
     subscribers = get_subscriber_ids()
-    print(f"Надсилання ранкового зведення для {len(subscribers)} підписників...")
-
+    print(f"Надсилання сповіщення для {len(subscribers)} підписників...")
     for chat_id in subscribers:
-        if chart_bytes and len(text) <= 1024:
-            resp = requests.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                data={"chat_id": chat_id, "caption": text, "parse_mode": "HTML"},
-                files={"photo": ("brent_chart.png", chart_bytes, "image/png")},
-                timeout=20,
-            )
-            if resp.ok:
-                continue
-            print(f"Не вдалося надіслати фото користувачу {chat_id}: {resp.text}")
-
         resp = requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
             json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
             timeout=15,
         )
         if not resp.ok:
-            print(f"Не вдалося надіслати повідомлення користувачу {chat_id}: {resp.text}")
+            print(f"Не вдалося надіслати користувачу {chat_id}: {resp.text}")
 
 
 def main() -> None:
-    now_kyiv = datetime.now(KYIV_TZ)
-    today_str = now_kyiv.strftime("%Y-%m-%d")
-
+    brent = fetch_brent_price()
     state = load_state()
 
-    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    if not is_manual and state.get("last_daily_date") == today_str:
-        print(f"Ранкове зведення за {today_str} уже було надіслано.")
+    if state["brent"] is None:
+        state["brent"] = brent
+        save_state(state)
+        send_telegram(
+            "✅ <b>Моніторинг нафти Brent (BZ=F) запущено</b>\n"
+            f"Базова ціна Brent: <b>${brent:.2f}</b>\n"
+            f"Поріг сповіщення: &gt; ${THRESHOLD:.2f} від попереднього сповіщення"
+        )
         return
 
-    market = fetch_brent_data()
-    brent = market["price"]
-    prev_brent = state.get("brent") or brent
-    brent_diff = brent - prev_brent
-
-    fx = fetch_nbu_rates()
-    if fx:
-        fx_block = (
-            f"💵 <b>USD/UAH:</b> {fx['USD']:.2f} | "
-            f"<b>EUR/UAH:</b> {fx['EUR']:.2f}"
+    brent_diff = brent - state["brent"]
+    if abs(brent_diff) <= THRESHOLD:
+        print(
+            f"Змін > ${THRESHOLD:.2f} немає. "
+            f"Brent (BZ=F): {brent:.2f} (diff {brent_diff:+.2f})"
         )
-        fx_summary = f"НБУ USD={fx['USD']:.2f} грн, EUR={fx['EUR']:.2f} грн"
-    else:
-        fx_block = "💵 Курс НБУ тимчасово недоступний"
-        fx_summary = "курс НБУ недоступний"
+        return
 
-    icon = "📈" if brent_diff >= 0 else "📉"
-    price_line = f"{icon} <b>Brent:</b> ${brent:.2f} ({brent_diff:+.2f}$ від ${prev_brent:.2f})"
-    context_line = (
-        f"📊 <b>День:</b> ${market['day_low']:.2f}–${market['day_high']:.2f}\n"
-        f"🗓 <b>Тиждень:</b> {market['week_diff']:+.2f}$ ({market['week_pct']:+.1f}%) | "
-        f"<b>Місяць:</b> {market['month_diff']:+.2f}$ ({market['month_pct']:+.1f}%)"
-    )
-
+    icon = "📈" if brent_diff > 0 else "📉"
+    summary = f"Brent {brent_diff:+.2f}$ до ${brent:.2f}"
     news_items = fetch_raw_news(limit=5)
-    summary_text = f"Brent {brent:.2f}$ ({brent_diff:+.2f}$ від попереднього звіту, тиждень {market['week_pct']:+.1f}%, місяць {market['month_pct']:+.1f}%)"
-    analysis_uk = summarize_with_forecast_uk(summary_text, fx_summary, news_items)
+    reasons_uk = summarize_reasons_uk(summary, news_items)
 
     message = (
-        f"☀️ <b>Ранкове зведення ({now_kyiv.strftime('%d.%m.%Y')})</b>\n\n"
-        f"{price_line}\n"
-        f"{context_line}\n"
-        f"{fx_block}\n\n"
-        "<b>Фактори та прогноз:</b>\n"
-        f"{analysis_uk}"
+        "🛢 <b>Рух ціни на нафту Brent понад $1</b>\n\n"
+        f"{icon} <b>Brent:</b> ${brent:.2f} ({brent_diff:+.2f}$ від ${state['brent']:.2f})\n\n"
+        "<b>Основні причини:</b>\n"
+        f"{reasons_uk}"
     )
 
-    chart_bytes = fetch_chart_image(market["chart_labels"], market["chart_values"])
-    send_telegram(message, chart_bytes)
-
+    send_telegram(message)
     state["brent"] = brent
-    state["last_daily_date"] = today_str
     save_state(state)
 
 
