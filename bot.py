@@ -11,7 +11,6 @@ import requests
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 DEFAULT_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 SUBSCRIBERS_CSV_URL = os.environ.get("SUBSCRIBERS_CSV_URL", "").strip()
-OILPRICEAPI_KEY = os.environ["OILPRICEAPI_KEY"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 STATE_FILE = Path("oil_state.json")
@@ -39,15 +38,18 @@ def get_subscriber_ids() -> list[str]:
 
 
 def fetch_brent_price() -> float:
-    url = "https://api.oilpriceapi.com/v1/prices/latest"
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/BZ=F"
+    headers = {"User-Agent": "Mozilla/5.0"}
     resp = requests.get(
         url,
-        params={"by_code": "BRENT_CRUDE_USD"},
-        headers={"Authorization": f"Token {OILPRICEAPI_KEY}"},
+        params={"interval": "1m", "range": "1d"},
+        headers=headers,
         timeout=15,
     )
     resp.raise_for_status()
-    return float(resp.json()["data"]["price"])
+    data = resp.json()
+    meta = data["chart"]["result"][0]["meta"]
+    return float(meta["regularMarketPrice"])
 
 
 def fetch_raw_news(limit: int = 5) -> list[str]:
@@ -194,7 +196,7 @@ def main() -> None:
         state["brent"] = brent
         save_state(state)
         send_telegram(
-            "✅ <b>Моніторинг нафти Brent запущено</b>\n"
+            "✅ <b>Моніторинг нафти Brent (BZ=F) запущено</b>\n"
             f"Базова ціна Brent: <b>${brent:.2f}</b>\n"
             f"Поріг сповіщення: &gt; ${THRESHOLD:.2f} від попереднього сповіщення"
         )
@@ -204,7 +206,7 @@ def main() -> None:
     if abs(brent_diff) <= THRESHOLD:
         print(
             f"Змін > ${THRESHOLD:.2f} немає. "
-            f"Brent: {brent:.2f} (diff {brent_diff:+.2f})"
+            f"Brent (BZ=F): {brent:.2f} (diff {brent_diff:+.2f})"
         )
         return
 
