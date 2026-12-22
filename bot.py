@@ -98,4 +98,141 @@ def get_candidate_models() -> list[str]:
     resp.raise_for_status()
     models = resp.json().get("models", [])
     excluded = ("tts", "image", "audio", "embedding", "robotics", "computer-use")
-    supported =
+    supported = [
+        m["name"]
+        for m in models
+        if "generateContent" in m.get("supportedGenerationMethods", [])
+        and not any(tag in m["name"].lower() for tag in excluded)
+    ]
+    ordered = []
+    for exact in (
+        "models/gemini-3-flash-preview",
+        "models/gemini-2.5-flash-lite",
+        "models/gemini-2.5-pro",
+    ):
+        if exact in supported:
+            ordered.append(exact)
+    for name in supported:
+        if "flash" in name and name not in ordered:
+            ordered.append(name)
+    for name in supported:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+def summarize_reasons_uk(price_summary: str, news_items: list[str]) -> str:
+    if not news_items:
+        return "• Свіжі новини тимчасово недоступні."
+
+    if not GEMINI_API_KEY:
+        print("GEMINI_API_KEY не задано — використовую резервний переклад.")
+        return fallback_translate_uk(news_items)
+
+    prompt = (
+        "Ти фінансовий аналітик. На основі наведених нижче свіжих новин ринку нафти "
+        "поясни українською мовою у 2–3 коротких пунктах (маркер •), чому змінилася ціна на нафту Brent.\n"
+        "Пиши просто, без вступних фраз і без символів зірочки.\n\n"
+        f"Зміна ціни: {price_summary}\n\n"
+        "Останні новини:\n" + "\n".join(f"- {n}" for n in news_items)
+    )
+
+    try:
+        candidates = get_candidate_models()
+        for model_name in candidates[:5]:
+            url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            for attempt in range(2):
+                resp = requests.post(
+                    url,
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                    timeout=20,
+                )
+                if resp.status_code == 404:
+                    break
+                if resp.status_code in (429, 503):
+                    time.sleep(2)
+                    continue
+                if not resp.ok:
+                    break
+                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                print(f"Успішно використано модель: {model_name}")
+                return html.escape(text)
+    except Exception as exc:
+        print(f"Помилка запиту до Gemini API: {exc}")
+
+    print("Усі моделі Gemini тимчасово недоступні — вмикаю резервний переклад.")
+    return fallback_translate_uk(news_items)
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return {"brent": data.get("brent")}
+    return {"brent": None}
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def send_telegram(text: str) -> None:
+    subscribers = get_subscriber_ids()
+    print(f"Надсилання сповіщення для {len(subscribers)} підписників...")
+    for chat_id in subscribers:
+        for attempt in range(3):
+            try:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                    json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+                    timeout=15,
+                )
+                if not resp.ok:
+                    print(f"Не вдалося надіслати користувачу {chat_id}: {resp.text}")
+                break
+            except requests.exceptions.RequestException as exc:
+                print(f"Спроба {attempt + 1}/3 для {chat_id} не вдалася: {exc}")
+                if attempt < 2:
+                    time.sleep(2)
+
+
+def main() -> None:
+    brent = fetch_brent_price()
+    state = load_state()
+
+    if state["brent"] is None:
+        state["brent"] = brent
+        save_state(state)
+        send_telegram(
+            "✅ <b>Моніторинг нафти Brent (BZ=F) запущено</b>\n"
+            f"Базова ціна Brent: <b>${brent:.2f}</b>\n"
+            f"Поріг сповіщення: &gt; ${THRESHOLD:.2f} від попереднього сповіщення"
+        )
+        return
+
+    brent_diff = brent - state["brent"]
+    if abs(brent_diff) <= THRESHOLD:
+        print(
+            f"Змін > ${THRESHOLD:.2f} немає. "
+            f"Brent (BZ=F): {brent:.2f} (diff {brent_diff:+.2f})"
+        )
+        return
+
+    icon = "📈" if brent_diff > 0 else "📉"
+    summary = f"Brent {brent_diff:+.2f}$ до ${brent:.2f}"
+    news_items = fetch_raw_news(limit=5)
+    reasons_uk = summarize_reasons_uk(summary, news_items)
+
+    message = (
+        "🛢 <b>Рух ціни на нафту Brent понад $1</b>\n\n"
+        f"{icon} <b>Brent:</b> ${brent:.2f} ({brent_diff:+.2f}$ від ${state['brent']:.2f})\n\n"
+        "<b>Основні причини:</b>\n"
+        f"{reasons_uk}"
+    )
+
+    send_telegram(message)
+    state["brent"] = brent
+    save_state(state)
+
+
+if __name__ == "__main__":
+    main()
